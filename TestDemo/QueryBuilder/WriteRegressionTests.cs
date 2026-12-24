@@ -87,14 +87,12 @@ public class WriteRegressionTests
     }
 
     [TestMethod]
-    [DataRow(false, false, 1)]
-    [DataRow(false, true, 1)]
-    [DataRow(true, false, 3)]
-    [DataRow(true, true, 3)]
-    public void EmptyOrLists_PreserveBooleanOperator(bool notIn, bool nullList, int expected)
+    [DataRow(false, 1)]
+    [DataRow(true, 3)]
+    public void EmptyOrLists_PreserveBooleanOperator(bool notIn, int expected)
     {
         var model = db.Update("items").SetValue("score", 99).Where("id", 1);
-        var list = nullList ? null! : Array.Empty<int>();
+        var list = Array.Empty<int>();
         if (notIn) model.OrWhereNotIn("id", list);
         else model.OrWhereIn("id", list);
         Assert.AreEqual(expected, Execute(model));

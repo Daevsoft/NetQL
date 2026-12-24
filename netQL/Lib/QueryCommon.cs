@@ -19,6 +19,77 @@ namespace Daevsoft.Lib
         protected string? endQuotSql;
         protected string? bindSymbol;
 
+        private static readonly Regex SymbolOperator = new Regex(@"^(?!.*(?:--|/\*|\*/))[-+*/<>=!~@#%^&|?]{1,5}$", RegexOptions.Compiled);
+        private static readonly HashSet<string> WordOperators = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "LIKE", "NOT LIKE", "ILIKE", "NOT ILIKE", "LIKE BINARY", "NOT LIKE BINARY", "SIMILAR TO", "NOT SIMILAR TO",
+            "REGEXP", "NOT REGEXP", "RLIKE", "NOT RLIKE", "GLOB", "NOT GLOB", "MATCH", "NOT MATCH",
+            "IN", "NOT IN", "BETWEEN", "NOT BETWEEN",
+            "IS", "IS NOT", "IS DISTINCT FROM", "IS NOT DISTINCT FROM"
+        };
+
+        // The operator is emitted verbatim, so anything outside this grammar would be raw SQL.
+        internal static string CheckOperator(string valueOperator)
+        {
+            var text = string.Join(" ", (valueOperator ?? string.Empty).Split((char[])null, StringSplitOptions.RemoveEmptyEntries));
+            if (WordOperators.Contains(text) || SymbolOperator.IsMatch(text)) return valueOperator;
+            int space = text.LastIndexOf(' ');
+            if (space > 0 && SymbolOperator.IsMatch(text.Substring(0, space)))
+            {
+                var quantifier = text.Substring(space + 1).ToUpperInvariant();
+                if (quantifier == "ANY" || quantifier == "ALL" || quantifier == "SOME") return valueOperator;
+            }
+            throw new ArgumentException("Unsupported comparison operator: '" + valueOperator + "'. Use WhereRaw for trusted SQL expressions.", nameof(valueOperator));
+        }
+
+        internal static string CheckPredicate(string predicate)
+        {
+            if (string.IsNullOrWhiteSpace(predicate)) throw new ArgumentException("A raw predicate is required.", nameof(predicate));
+            return predicate;
+        }
+
+        // Splits "a, COALESCE(b, 'x,y')" on the commas that separate columns, not on function arguments.
+        protected List<string> SplitColumns(string columns)
+        {
+            var parts = new List<string>();
+            int depth = 0, start = 0;
+            char closing = '\0';
+            for (int i = 0; i < columns.Length; i++)
+            {
+                char character = columns[i];
+                if (closing != '\0') { if (character == closing) closing = '\0'; }
+                else if (character == '\'') closing = character;
+                else if (character == quotSql[0]) closing = endQuotSql[0];
+                else if (character == '(') depth++;
+                else if (character == ')') depth--;
+                else if (character == ',' && depth <= 0)
+                {
+                    parts.Add(columns.Substring(start, i - start).Trim());
+                    start = i + 1;
+                }
+            }
+            parts.Add(columns.Substring(start).Trim());
+            return parts;
+        }
+
+        // Npgsql refuses to write a CLR enum through an integer parameter.
+        internal static object ToProviderValue(object value, DbType type)
+        {
+            if (value == null) return DBNull.Value;
+            if (!(value is Enum)) return value;
+            switch (type)
+            {
+                case DbType.String:
+                case DbType.AnsiString:
+                case DbType.StringFixedLength:
+                case DbType.AnsiStringFixedLength:
+                case DbType.Object:
+                    return value;
+                default:
+                    return Convert.ChangeType(value, Enum.GetUnderlyingType(value.GetType()), System.Globalization.CultureInfo.InvariantCulture);
+            }
+        }
+
         protected string QuoteIdentifierPart(string text)
         {
             if (text == "*") return text;
@@ -96,6 +167,9 @@ namespace Daevsoft.Lib
             if (typeProp == typeof(Guid)) return DbType.Guid;
             if (typeProp == typeof(DateTimeOffset)) return DbType.DateTimeOffset;
             if (typeProp == typeof(TimeSpan)) return DbType.Time;
+            // DateOnly/TimeOnly do not exist in the library targets; match consumers' types by name.
+            if (typeProp.FullName == "System.DateOnly") return DbType.Date;
+            if (typeProp.FullName == "System.TimeOnly") return DbType.Time;
             switch (Type.GetTypeCode(typeProp))
             {
                 case TypeCode.Boolean: return DbType.Boolean;
@@ -147,6 +221,9 @@ namespace Daevsoft.Lib
         public class SetWhereRaw : SetWhere
         {
             public bool IsRaw { set; get; }
+            // A whole caller-supplied predicate: rendered in parentheses so an inner OR
+            // cannot detach the surrounding AND filters.
+            internal bool IsPredicate { set; get; }
         }
         public class SetWhereIn : SetWhere
         {

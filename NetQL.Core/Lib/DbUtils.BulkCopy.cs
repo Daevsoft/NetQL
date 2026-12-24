@@ -37,6 +37,7 @@ namespace Daevsoft.Lib
             bool manageTransaction = false;
             try
             {
+                EnsureTransactionUsable();
                 manageTransaction = transactional && !HasTransaction;
                 if (manageTransaction) useTransaction = true;
                 OpenConnection();
@@ -52,6 +53,7 @@ namespace Daevsoft.Lib
                     try { EndTransaction(false); }
                     catch (Exception cleanup) { error.Data["NetQL.RollbackError"] = cleanup; }
                 }
+                else AbortOwnedTransaction(error);
                 throw;
             }
             finally
@@ -75,6 +77,7 @@ namespace Daevsoft.Lib
             bool manageTransaction = false;
             try
             {
+                EnsureTransactionUsable();
                 cancellationToken.ThrowIfCancellationRequested();
                 manageTransaction = transactional && !HasTransaction;
                 if (manageTransaction) useTransaction = true;
@@ -88,6 +91,12 @@ namespace Daevsoft.Lib
                 failure = error;
                 if (manageTransaction)
                 {
+                    try { await EndTransactionAsync(false, CancellationToken.None).ConfigureAwait(false); }
+                    catch (Exception cleanup) { error.Data["NetQL.RollbackError"] = cleanup; }
+                }
+                else if (ownsTransaction)
+                {
+                    transactionAborted = true;
                     try { await EndTransactionAsync(false, CancellationToken.None).ConfigureAwait(false); }
                     catch (Exception cleanup) { error.Data["NetQL.RollbackError"] = cleanup; }
                 }

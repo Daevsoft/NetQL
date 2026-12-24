@@ -176,7 +176,8 @@ namespace Daevsoft.Lib
         }
         private SqlModel InList<B>(string columnName, B[] values, string valueOperator, string operatorKeyword)
         {
-            if (values == null || values.Length == 0)
+            if (values == null) throw new ArgumentNullException(nameof(values));
+            if (values.Length == 0)
             {
                 whereValues.Add(new SetWhereRaw
                 {
@@ -211,7 +212,7 @@ namespace Daevsoft.Lib
         }
         public SqlModel WhereRaw(string whereQuery)
         {
-            whereValues.Add(new SetWhereRaw { Column = null, BindName = null, Value = whereQuery, ValueOperator = string.Empty, IsRaw = true });
+            whereValues.Add(new SetWhereRaw { Column = null, BindName = null, Value = CheckPredicate(whereQuery), ValueOperator = string.Empty, IsRaw = true, IsPredicate = true });
             return this;
         }
         private int identity = 0;
@@ -229,6 +230,7 @@ namespace Daevsoft.Lib
             }
             var properties = wheres.GetType().GetProperties().AsEnumerable();
             int propertiesLength = properties.Count();
+            if (propertiesLength == 0) throw new ArgumentException("A filter object needs at least one property.", nameof(wheres));
 
             for (int i = 0; i < propertiesLength; i++)
             {
@@ -290,6 +292,7 @@ namespace Daevsoft.Lib
             }
             var properties = wheres.GetType().GetProperties().AsEnumerable();
             int propertiesLength = properties.Count();
+            if (propertiesLength == 0) throw new ArgumentException("A filter object needs at least one property.", nameof(wheres));
 
             for (int i = 0; i < propertiesLength; i++)
             {
@@ -351,7 +354,7 @@ namespace Daevsoft.Lib
             {
                 Column = columnName,
                 Operator = oOperator,
-                ValueOperator = valueOperator,
+                ValueOperator = CheckOperator(valueOperator),
                 Value = "(" + subQuery.GenerateQuery() + ")",
                 SubDbUtil = subQuery
             });
@@ -371,7 +374,7 @@ namespace Daevsoft.Lib
         public SqlModel Where<B>(string columnName, string oOperator, B value, Func<string, string> customBind = null)
         {
             string bindName = FixBindName(columnName, "_" + identity + "_" + whereValues.Count);
-            whereValues.Add(new SetWhere { Column = columnName, BindName = bindName, Value = value, VType = GetType(value), CustomBind = customBind, ValueOperator = oOperator });
+            whereValues.Add(new SetWhere { Column = columnName, BindName = bindName, Value = value, VType = GetType(value), CustomBind = customBind, ValueOperator = CheckOperator(oOperator) });
             return this;
         }
         public SqlModel OrWhere<B>(string columnName, B value, Func<string, string> customBind = null)
@@ -383,7 +386,7 @@ namespace Daevsoft.Lib
         public SqlModel OrWhere<B>(string columnName, string oOperator, B value, Func<string, string> customBind = null)
         {
             string bindName = FixBindName(columnName, "_" + identity + "_" + whereValues.Count);
-            whereValues.Add(new SetWhere { Column = columnName, BindName = bindName, Value = value, VType = GetType(value), CustomBind = customBind, Operator = "OR", ValueOperator = oOperator });
+            whereValues.Add(new SetWhere { Column = columnName, BindName = bindName, Value = value, VType = GetType(value), CustomBind = customBind, Operator = "OR", ValueOperator = CheckOperator(oOperator) });
             return this;
         }
         public SqlModel OrWhereRaw(string columnName, object value, Func<string, string> customBind = null)
@@ -550,14 +553,26 @@ namespace Daevsoft.Lib
         private int EffectiveChunkSize()
         {
             int size = bulkChunkSize;
+            int columns = Math.Max(1, bulkInsertData[0].Count);
+            size = Math.Min(size, (ParameterLimit() - additionalParameters.Count) / columns);
             if (string.Equals(dbUtils.ProviderName, "SqlServer", StringComparison.OrdinalIgnoreCase))
-            {
-                int columns = bulkInsertData[0].Count;
-                int parameterRows = Math.Max(1, (2100 - additionalParameters.Count) / Math.Max(1, columns));
-                size = Math.Min(size, Math.Min(1000, parameterRows));
-            }
+                size = Math.Min(size, 1000);
             return Math.Max(1, size);
         }
+        // Largest number of bound values the provider accepts in one command.
+        private int ParameterLimit()
+        {
+            switch (dbUtils.ProviderName)
+            {
+                case "SqlServer": return SqlServerParameterLimit;
+                // SQLite before 3.32 stops at 999, and its by-name binding is quadratic in the
+                // parameter count, so small statements are also much faster.
+                case "SQLite": return 999;
+                default: return 65535;
+            }
+        }
+        // SQL Server allows 2100, but sp_executesql spends two on the statement and its declarations.
+        private const int SqlServerParameterLimit = 2098;
         private void PrepareChunkExecution(List<List<Set>> rows)
         {
             ValidateProviderLimits(rows);
@@ -605,9 +620,9 @@ namespace Daevsoft.Lib
                 throw new InvalidOperationException("SQL Server accepts at most 1000 rows per INSERT statement, but this batch has "
                     + rows.Count + " rows. Split the batch into chunks of 1000 rows or fewer.");
             int parameters = rows.Sum(row => row.Count) + additionalParameters.Count;
-            if (parameters > 2100)
-                throw new InvalidOperationException("SQL Server accepts at most 2100 parameters per command, but this batch needs "
-                    + parameters + ". Split the batch into chunks with at most 2100 / columnCount rows each.");
+            if (parameters > SqlServerParameterLimit)
+                throw new InvalidOperationException("SQL Server accepts at most 2100 parameters per command (2098 usable), but this batch needs "
+                    + parameters + ". Split the batch into chunks with at most 2098 / columnCount rows each.");
         }
         protected DbUtils assignWhereParameters(List<SetWhere> wheres, ref DbUtils db)
         {
@@ -707,6 +722,8 @@ namespace Daevsoft.Lib
                     bindingValue = "(" + string.Join(",", inValues.Items.Select(RenderValue)) + ")";
                 else if (value is SubWhere sub)
                     bindingValue = "(" + (sub.Column == null ? sub.SubDbUtil.GenerateWhere(true) : sub.SubDbUtil.GenerateQuery()) + ")";
+                else if (value is SetWhereRaw predicate && predicate.IsPredicate)
+                    bindingValue = "(" + value.Value + ")";
                 else if (value is SetWhereRaw raw && raw.IsRaw)
                     bindingValue = value.Value?.ToString() ?? "NULL";
                 else if (NullOperator(value) != null)

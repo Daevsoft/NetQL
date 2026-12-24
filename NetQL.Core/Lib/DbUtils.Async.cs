@@ -111,6 +111,7 @@ namespace Daevsoft.Lib
                 failure = error;
                 if (ownsTransaction)
                 {
+                    transactionAborted = true;
                     try { await EndTransactionAsync(false, CancellationToken.None).ConfigureAwait(false); }
                     catch (Exception cleanup) { error.Data["NetQL.RollbackError"] = cleanup; }
                 }
@@ -157,14 +158,22 @@ namespace Daevsoft.Lib
         public async Task CommitAsync(CancellationToken cancellationToken = default)
         {
             EnterOperation();
-            try { await EndTransactionAsync(true, cancellationToken).ConfigureAwait(false); }
+            try
+            {
+                EnsureTransactionUsable();
+                await EndTransactionAsync(true, cancellationToken).ConfigureAwait(false);
+            }
             finally { Volatile.Write(ref executing, 0); }
         }
 
         public async Task RollbackAsync(CancellationToken cancellationToken = default)
         {
             EnterOperation();
-            try { await EndTransactionAsync(false, cancellationToken).ConfigureAwait(false); }
+            try
+            {
+                transactionAborted = false;
+                await EndTransactionAsync(false, cancellationToken).ConfigureAwait(false);
+            }
             finally { Volatile.Write(ref executing, 0); }
         }
 

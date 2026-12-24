@@ -254,7 +254,7 @@ These are implemented SQL-generation choices, **not live integration certificati
 - `RIGHT JOIN` availability depends on server/version, notably older SQLite releases. NetQL does not emulate unsupported joins.
 - Raw expressions/functions are not translated. `NOW()`, `DATE_TRUNC`, casts, JSON operators, date arithmetic, and timezone rules are database-specific.
 - Booleans, `Guid`, dates, decimals, parameter sizes, collations, `LIKE`, affected-row counts, and transaction isolation must be tested against the selected driver/server.
-- Bulk statements and `IN` lists consume parameters. SQL Server batches are rejected before execution when they exceed 1000 rows or 2100 parameters; `Bulk(rows, chunkSize)` splits them automatically instead, but other servers, statement length, and driver limits still require caller batching or `BulkCopy`.
+- Bulk statements and `IN` lists consume parameters. SQL Server batches are rejected before execution when they exceed 1000 rows or 2098 parameters; `Bulk(rows, chunkSize)` splits them automatically instead, but other servers, statement length, and driver limits still require caller batching or `BulkCopy`.
 - Oracle `IN`/`NOT IN` lists longer than 1000 expressions are rendered as parenthesized `OR`/`AND` chunk groups automatically (ORA-01795). Other providers keep one list; their parameter ceilings still apply.
 
 The connection-string constructor searches these driver types, in order where alternatives are listed:
@@ -279,7 +279,7 @@ Ordinary string **values**, including strings beginning with `!!`, are always li
 |---|---|
 | Ordinary values / `AddParameter` | Bind data; never concatenate it into SQL |
 | Table/column/alias names | Select from an application allowlist |
-| Operators and sort direction | Select constants or validated enums, not arbitrary request strings |
+| Operators and sort direction | Select constants or validated enums. `Where`/`OrWhere` reject operators outside the supported grammar, but still never pass request strings |
 | `Query`, `WhereRaw`, raw join conditions | Developer-owned SQL only; bind any variable values |
 | `AddRawValue` / `SetRawValue` | Explicit trusted SQL expressions, not user data |
 | `Str.Raw` in identifier/expression positions | Bypasses quoting; never use request text |
@@ -403,7 +403,7 @@ var hotels = db.Select("hotels")
     .ReadAsList<Hotel>();
 ```
 
-Ordinary `Where` calls combine with AND; `OrWhere` combines with OR. SQL precedence still applies. `Wrap` produces an AND-connected parenthesized group; `OrWrap` produces an OR-connected group. Both are available on **both library variants**, and on read and write builders. Groups can nest. An anonymous-object `Where` adds one AND predicate per property; null properties become `IS NULL`. Use nonempty groups and simple filter objects.
+Ordinary `Where` calls combine with AND; `OrWhere` combines with OR. SQL precedence still applies. `Wrap` produces an AND-connected parenthesized group; `OrWrap` produces an OR-connected group. Both are available on **both library variants**, and on read and write builders. Groups can nest. An anonymous-object `Where` adds one AND predicate per property; null properties become `IS NULL`. Use nonempty groups and simple filter objects; an object without properties is rejected instead of silently matching every row.
 
 ```csharp
 var active = db.Select("hotels")
@@ -451,7 +451,7 @@ var chosen = db.Select("hotels")
 
 Oracle renders lists above 1000 expressions as `(... IN (...) OR ... IN (...))` (or the `AND` form for `NOT IN`) so the statement stays within the provider limit; other providers receive a single list. Parameter ceilings still apply to very large sets.
 
-In particular, OR with empty NOT IN can make a group true; do not confuse that with “ignore this optional filter.” Decide at the application boundary whether an omitted filter should be omitted or given set semantics. Pass an empty array rather than a null collection: read builders reject null arrays, while the legacy write list path treats null as empty. SQL `NOT IN` containing a null element has three-valued logic; add explicit null conditions when appropriate.
+In particular, OR with empty NOT IN can make a group true; do not confuse that with “ignore this optional filter.” Decide at the application boundary whether an omitted filter should be omitted or given set semantics. Pass an empty array rather than a null collection: read and write builders both reject null arrays, because a null `NOT IN` list used to match every row of an UPDATE/DELETE. SQL `NOT IN` containing a null element has three-valued logic; add explicit null conditions when appropriate.
 
 ### Trusted expressions and custom binds
 
@@ -463,7 +463,9 @@ var matches = db.Select("hotels")
 
 The value is still bound. Only the application-owned `LOWER(...)` expression and placeholder transformation are raw. This is not a portable function registry.
 
-`WhereRaw("predicate")` appends a whole predicate; `WhereRaw("column", ">=", "CURRENT_TIMESTAMP")` quotes the column but emits the right-hand SQL verbatim. Use `Str.Raw` on the **column** when that side is also an expression. Never manually quote untrusted values into either form.
+`WhereRaw("predicate")` appends a whole predicate **inside parentheses**, so an `OR` in it cannot escape the surrounding tenant/security filters. It must be a predicate only (no trailing `ORDER BY`), and blank predicates are rejected; `WhereRaw("column", ">=", "CURRENT_TIMESTAMP")` quotes the column but emits the right-hand SQL verbatim. Use `Str.Raw` on the **column** when that side is also an expression. Never manually quote untrusted values into either form.
+
+Comparison operators passed to `Where`/`OrWhere` are limited to symbolic operators (`=`, `<>`, `>=`, `@>`, `~*`, …, optionally followed by `ANY`/`ALL`/`SOME`) and the word operators `LIKE`, `ILIKE`, `SIMILAR TO`, `REGEXP`, `RLIKE`, `GLOB`, `MATCH`, `IN`, `BETWEEN` (each also with `NOT`), `IS [NOT]`, and `IS [NOT] DISTINCT FROM`. Anything else throws `ArgumentException`; use `WhereRaw` for other trusted SQL.
 
 ### Joins and aliases
 
@@ -677,7 +679,7 @@ This helper owns the transaction boundary; do not call it inside another compone
 - Do not combine `.Bulk(...)` with `.AddValue(...)` / `.AddRawValue(...)` on one insert.
 - Null and ordinary string values, including `!!` prefixes, stay bound values.
 - Multiple `.Bulk(...)` calls can append compatible rows, but the resulting statement still has limits.
-- SQL Server statements above 1000 rows or 2100 parameters throw before any command runs; use `Bulk(rows, chunkSize)` or `BulkCopy` instead of splitting by hand.
+- SQL Server statements above 1000 rows or 2098 parameters (2100 minus two reserved by `sp_executesql`) throw before any command runs; use `Bulk(rows, chunkSize)` or `BulkCopy` instead of splitting by hand.
 - There is no identity retrieval or universal upsert API.
 
 Pass a chunk size to split the snapshot into several statements executed as **one atomic unit**:
@@ -703,7 +705,7 @@ Chunking semantics:
 - Without a configured transaction, `Bulk(rows, chunkSize)` opens an owned transaction and commits once at the end. Any chunk failure rolls back every chunk.
 - If the session already has `Transaction()` active, chunks join it and it stays open; you commit or roll back. Nothing is committed implicitly.
 - `Bulk(rows, chunkSize, commitEachChunk: true)` opts out of atomicity: each chunk commits independently, so earlier chunks survive a later failure. This is for resumable checkpoints, not all-or-nothing writes. It is rejected if a transaction is configured.
-- SQL Server chunk sizes are capped automatically at 1000 rows and at the row count that keeps parameters under 2100 (minus any additional parameters). Other providers use the requested size.
+- Chunk sizes are capped automatically so a statement stays within the provider parameter ceiling: 2098 for SQL Server (and 1000 rows), 999 for SQLite, 65535 elsewhere. With `commitEachChunk: true` a capped chunk therefore commits fewer rows than requested.
 - Chunking applies to inserts only; `Update(...).Bulk(...)` is a single-statement path.
 - Large transactions increase lock/log pressure; use native bulk copy for high-volume loads.
 
@@ -794,13 +796,13 @@ This assumes `audit_log(action, record_id, occurred_at)` with any other required
 | `Transaction()` | Enable deferred begin, using provider-default isolation |
 | `Transaction(isolationLevel)` | Enable deferred begin with requested isolation; provider must support it |
 | Successful command | Keep transaction active for the next sequential command |
-| Command/reader/callback failure or cancellation | Attempt rollback of the owned transaction; preserve the original operation error |
+| Command/reader/callback/bulk-copy failure or cancellation | Attempt rollback of the owned transaction; preserve the original operation error. Until `Rollback()` or a new `Transaction()`, `Commit()` and every statement that is not a plain `SELECT` throw `InvalidOperationException` |
 | `Commit()` / `CommitAsync()` | Complete/dispose owned transaction and reset transaction mode |
 | `Rollback()` / `RollbackAsync()` | Roll back/dispose owned transaction and reset transaction mode |
 | Completion with no active transaction | Clear the pending mode; no database transaction to complete |
 | Disposal / `Close()` with unfinished owned transaction | Roll back rather than commit |
 
-Rollback after an operation already rolled back is safe; start a **new statement** before subsequent work. Completion closes an owned connection unless keep-alive is enabled. `Commit(false)` is a legacy conditional no-op in transaction mode; use the default `Commit()` for an actual completion. Changing transaction mode while a transaction is active is rejected. Nested transactions/savepoints are not a fluent feature.
+Rollback after an operation already rolled back is safe, and it is how you acknowledge the failure: catching an error and simply continuing would otherwise autocommit the second half of a unit of work whose first half is gone. Completion closes an owned connection unless keep-alive is enabled. `Commit(false)` is a legacy conditional no-op in transaction mode; use the default `Commit()` for an actual completion. Changing transaction mode while a transaction is active is rejected. Nested transactions/savepoints are not a fluent feature.
 
 Atomicity only covers commands enlisted in that database transaction. Email, HTTP calls, file writes, and another independent connection are not automatically included. A network failure or cancellation during commit can leave the outcome **unknown** to the application; reconcile by a durable business/idempotency key rather than assuming nothing committed.
 
@@ -1115,7 +1117,7 @@ public class DocumentRow
 public enum DocumentState { Draft = 0, Published = 1 }
 ```
 
-- Native reader conversion supports nullable types, numeric primitives, booleans, strings, dates, `Guid`, `byte[]`, and enums. `Guid` can come from a native value, string, or bytes; enums can come from names or underlying numeric values. `DateTimeOffset` and `TimeSpan` have conversion paths too. This does not mean every provider can store every CLR type identically.
+- Native reader conversion supports nullable types, numeric primitives, booleans, strings, dates, `Guid`, `byte[]`, and enums. `Guid` can come from a native value, string, or bytes; enums can come from names or underlying numeric values. `DateTimeOffset`, `TimeSpan`, `DateOnly`, and `TimeOnly` have conversion paths too, including `DateOnly` → `DateTime` and `TimeOnly` → `TimeSpan` for drivers such as Npgsql 10 that return the newer types. This does not mean every provider can store every CLR type identically.
 - Conversions use invariant culture rather than parsing according to the machine's current culture. Timezone policy and provider-specific representations still belong to the application.
 - Database null maps to `null` for nullable/reference types and `default(T)` for non-nullable value types. Choose nullable properties/scalars when null is meaningful; otherwise missing values can look like zero/false.
 - A column absent from the result leaves a mapped property's initialized/default value unchanged. Named reader access to a missing column throws; `IsColumnExist(name)` can check first.
@@ -1134,7 +1136,7 @@ Write mapping distinctions:
 
 Bulk rejects malformed/indexed rows rather than trying to map them. Prefer separate read/write DTOs and omit generated/computed columns explicitly. `[Key]` / `[DatabaseGenerated]` do not provide automatic generated-column handling. String APIs such as `.Where("Id", id)` do **not** consult DTO `[Column]` attributes; use database column names.
 
-Automatic parameter inference covers common primitive/nullable types, enums' underlying types, `Guid`, binary arrays, `DateTimeOffset`, and `TimeSpan`; fallback types use `DbType.String`. Override `DbType` when required, and test driver conversions rather than assuming schema validation.
+Automatic parameter inference covers common primitive/nullable types, enums' underlying types, `Guid`, binary arrays, `DateTimeOffset`, `TimeSpan`, `DateOnly`, and `TimeOnly`; enum values are sent as their underlying number; fallback types use `DbType.String`. Override `DbType` when required, and test driver conversions rather than assuming schema validation.
 
 ## Migration notes
 
@@ -1157,9 +1159,16 @@ Intentional changes from older repository behavior:
 | Core lacked read `Wrap` / some constructors | Both variants now expose grouping and the same constructor choices, including connection-string construction |
 | Async required application-side wrappers | Native provider async APIs and cancellation are available; do not use `Task.Run` wrappers |
 | Large Oracle `IN` lists failed with ORA-01795 | Lists above 1000 expressions are rendered as parenthesized chunks automatically; generated SQL shape changes only above that threshold |
-| Oversized SQL Server bulk inserts failed inside the provider | Batches above 1000 rows or 2100 parameters are rejected with an actionable message before execution; pass a `chunkSize` to `Bulk` or use `BulkCopy` to split them |
+| Oversized SQL Server bulk inserts failed inside the provider | Batches above 1000 rows or 2098 parameters are rejected with an actionable message before execution; pass a `chunkSize` to `Bulk` or use `BulkCopy` to split them |
 | `ReadAs<T>` used reflection per column per row | Mapping factories/setters are compiled once per type and cached; structs fall back to boxed reflection but remain supported |
 | Bulk loading meant hand-written `Chunk` loops or provider-specific code | `Bulk(rows, chunkSize)` chunks transactional SQL automatically; `BulkCopy`/`BulkCopyAsync` use the driver's native loader where available |
+
+| A caught failure inside `Transaction()` let later writes autocommit and `Commit()` succeed | Writes and `Commit()` throw until `Rollback()` or a new `Transaction()`; plain `SELECT` reads stay available |
+| `WhereRaw("a OR b")` could widen the preceding filters | The whole predicate is parenthesized; remove trailing clauses such as `ORDER BY` from raw predicates |
+| Null list on `Update`/`Delete` meant "empty", and `Where(new { })` meant "no filter" | Both throw; decide explicitly what a missing filter means |
+| Any string was accepted as an operator | Only the documented operator grammar is accepted; use `WhereRaw` for the rest |
+| `Select("COALESCE(a,b), c", …)` / `OrderBy` split inside function arguments | Only top-level commas separate columns |
+| Bulk-copy driver errors arrived as `TargetInvocationException`; `BulkCopyAsync` failed on Npgsql | Driver exceptions surface unchanged; `Task` and `ValueTask` driver APIs are both awaited |
 
 Review behavior changes in an isolated database before deployment, especially raw expressions, transaction ownership, filters, and persisted writes. Regression coverage is not proof that every existing application's SQL is portable or error-free.
 
@@ -1176,7 +1185,7 @@ dotnet test NetQL.RegressionTests/NetQL.RegressionTests.csproj
 dotnet test NetQL.RegressionTests/NetQL.RegressionTests.csproj -p:NetQLVariant=Core
 ```
 
-Current regression baseline: **155 passing test cases for each variant**. The suite covers session/statement cleanup, generated/executed SQL, literal/raw values, nulls, list predicates, write validation, compiled POCO mapping (including structs and init-only properties), chunked bulk writes (atomic, per-chunk, and caller-transaction modes), bulk copy orchestration (adapter seam, fallback, rollback, provider batch caps), ownership, async/cancellation, and provider formatting. Actual database execution is tested with **SQLite**; native bulk-copy adapters for the other providers are exercised only through fakes and SQL-generation assertions, **not verified live integration**. Run deployment-specific integration tests against your actual server/driver versions.
+Current regression baseline: **187 passing test cases for each variant**. The suite covers session/statement cleanup, generated/executed SQL, literal/raw values, nulls, list predicates, write validation, compiled POCO mapping (including structs and init-only properties), chunked bulk writes (atomic, per-chunk, and caller-transaction modes), bulk copy orchestration (adapter seam, fallback, rollback, provider batch caps), ownership, async/cancellation, and provider formatting. Actual database execution is tested with **SQLite**; native bulk-copy adapters for the other providers are exercised only through fakes and SQL-generation assertions, **not verified live integration** by this suite. The PostgreSQL adapter (sync and async) was additionally checked by hand against PostgreSQL 17 with Npgsql 10.0.1. Run deployment-specific integration tests against your actual server/driver versions.
 
 For library-only builds without database execution:
 
@@ -1217,7 +1226,7 @@ Preview with `query.GenerateQuery()` or `write.GenerateQuery()` before execution
 | Null assignment will not compile | Supply `SetValue<string>` or an explicit `DbType` overload |
 | Missing/default mapped properties or conversion error | Check selected aliases, `[Column]`, writable properties, actual driver values, and nullable types |
 | SQL Server paging rejected | Add explicit builder ordering with a stable key, or write complete native paging SQL |
-| Bulk rejected or exceeds provider limits | Check nonempty compatible row shapes, explicit-vs-bulk mixing, generated columns, and chunk size; SQL Server rejects >1000 rows or >2100 parameters with an explicit message |
+| Bulk rejected or exceeds provider limits | Check nonempty compatible row shapes, explicit-vs-bulk mixing, generated columns, and chunk size; SQL Server rejects >1000 rows or >2098 parameters with an explicit message |
 | Oracle rejects a long `IN` list | NetQL chunks >1000 expressions automatically; if the error persists, check the total bind count and split the query |
 | “Operation is already running” / session cannot be modified | Await prior work; no parallel calls, callback re-entry, or concurrent disposal on one session |
 | Clone cannot execute | Clones are for composition only; create a separate connection/session |
@@ -1235,7 +1244,7 @@ NetQL deliberately leaves these responsibilities to the application/provider:
 
 - No change tracking, relationship/lazy loading, migrations, schema validation, or automatic global tenant/soft-delete filters.
 - No universal date/string/JSON function layer, upsert syntax, or generated-ID mechanism.
-- Bulk paths are bounded by their documented limits: `Bulk(rows, chunkSize)` is still parameterized SQL (only SQL Server's row/parameter ceilings are capped automatically), and native `BulkCopy` adapters are reflective—driver-specific behavior, triggers, and identity handling remain the application's responsibility.
+- Bulk paths are bounded by their documented limits: `Bulk(rows, chunkSize)` is still parameterized SQL (chunks are capped to the provider parameter ceiling automatically), and native `BulkCopy` adapters are reflective—driver-specific behavior, triggers, and identity handling remain the application's responsibility.
 - No dedicated fluent HAVING/UNION/CTE/table-hint API; use complete parameterized SQL or direct ADO.NET as appropriate.
 - No automatic retries, distributed atomicity, savepoint/nested-transaction abstraction, or general parallel-session safety.
 - No guarantee that a cancellation means “nothing was written,” that rollback can undo external effects, or that an unsupported driver becomes compatible through a provider enum.

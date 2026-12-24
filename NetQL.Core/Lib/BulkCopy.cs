@@ -158,7 +158,26 @@ namespace Daevsoft.Lib
         {
             var method = target.GetType().GetMethod(methodName, Type.EmptyTypes);
             if (method == null) throw new NotSupportedException(target.GetType().FullName + " does not expose " + methodName + ".");
-            method.Invoke(target, null);
+            Call(method, target, null);
+        }
+
+        // Reflection would otherwise hide the driver's exception inside TargetInvocationException,
+        // and callers filter on the provider type (for example a unique-violation SqlState).
+        internal static Task CallAsync(MethodInfo method, object target, object[] arguments)
+        {
+            var result = Call(method, target, arguments);
+            // Drivers mix Task with ValueTask/ValueTask<T> (NpgsqlBinaryImporter.CompleteAsync, MySqlBulkCopy).
+            // Treating the latter as "not a task" would abandon a running operation on the connection.
+            if (result is Task task) return task;
+            var type = result?.GetType();
+            if (type == typeof(ValueTask) || (type != null && type.IsGenericType && type.GetGenericTypeDefinition() == typeof(ValueTask<>)))
+                return (Task)type.GetMethod("AsTask", Type.EmptyTypes).Invoke(result, null);
+            throw new NotSupportedException(method.DeclaringType + "." + method.Name + " did not return an awaitable task.");
+        }
+
+        internal static object Call(MethodInfo method, object target, params object[] arguments)
+        {
+            return method.Invoke(target, BindingFlags.DoNotWrapExceptions, null, arguments, null);
         }
     }
 
@@ -179,7 +198,7 @@ namespace Daevsoft.Lib
                 {
                     using (var table = context.CreateBatch(batch))
                     {
-                        write.Invoke(bulk, new object[] { table });
+                        BulkCopyReflection.Call(write, bulk, new object[] { table });
                         total += batch.Count;
                     }
                 }
@@ -209,8 +228,7 @@ namespace Daevsoft.Lib
                         var arguments = write.GetParameters().Length == 2
                             ? new object[] { table, cancellationToken }
                             : new object[] { table };
-                        var task = write.Invoke(bulk, arguments) as Task;
-                        if (task == null) throw new NotSupportedException(type.FullName + ".WriteToServerAsync did not return a Task.");
+                        var task = BulkCopyReflection.CallAsync(write, bulk, arguments);
                         await task.ConfigureAwait(false);
                         total += batch.Count;
                     }
@@ -265,7 +283,7 @@ namespace Daevsoft.Lib
                 {
                     using (var table = context.CreateBatch(batch))
                     {
-                        write.Invoke(bulk, new object[] { table });
+                        BulkCopyReflection.Call(write, bulk, new object[] { table });
                         total += batch.Count;
                     }
                 }
@@ -295,8 +313,7 @@ namespace Daevsoft.Lib
                         var arguments = write.GetParameters().Length == 2
                             ? new object[] { table, cancellationToken }
                             : new object[] { table };
-                        var task = write.Invoke(bulk, arguments) as Task;
-                        if (task == null) throw new NotSupportedException(type.FullName + ".WriteToServerAsync did not return a Task.");
+                        var task = BulkCopyReflection.CallAsync(write, bulk, arguments);
                         await task.ConfigureAwait(false);
                         total += batch.Count;
                     }
@@ -368,7 +385,7 @@ namespace Daevsoft.Lib
                 {
                     using (var table = context.CreateBatch(batch))
                     {
-                        write.Invoke(bulk, new object[] { fromReader ? (object)table.CreateDataReader() : table });
+                        BulkCopyReflection.Call(write, bulk, new object[] { fromReader ? (object)table.CreateDataReader() : table });
                         total += batch.Count;
                     }
                 }
@@ -416,7 +433,7 @@ namespace Daevsoft.Lib
                 long total = 0;
                 foreach (var row in rows)
                 {
-                    startRow.Invoke(importer, null);
+                    BulkCopyReflection.Call(startRow, importer, null);
                     foreach (var column in context.Columns)
                         WriteValue(importer, write, writeNull, column.GetValue(row), column);
                     total++;
@@ -481,7 +498,7 @@ namespace Daevsoft.Lib
                 throw new NotSupportedException("The PostgreSQL bulk copy adapter requires Npgsql.");
             var begin = connectionType.GetMethod("BeginBinaryImport", new[] { typeof(string) });
             if (begin == null) throw new NotSupportedException("This Npgsql version does not expose BeginBinaryImport.");
-            return begin.Invoke(context.Connection, new object[] { CopyCommand(context) });
+            return BulkCopyReflection.Call(begin, context.Connection, new object[] { CopyCommand(context) });
         }
 
         private static async Task<object> BeginAsync(BulkCopyContext context, CancellationToken cancellationToken)
@@ -491,8 +508,7 @@ namespace Daevsoft.Lib
                 throw new NotSupportedException("The PostgreSQL bulk copy adapter requires Npgsql.");
             var begin = connectionType.GetMethod("BeginBinaryImportAsync", new[] { typeof(string), typeof(CancellationToken) });
             if (begin == null) return Begin(context);
-            var task = begin.Invoke(context.Connection, new object[] { CopyCommand(context), cancellationToken }) as Task;
-            if (task == null) throw new NotSupportedException("BeginBinaryImportAsync did not return a Task.");
+            var task = BulkCopyReflection.CallAsync(begin, context.Connection, new object[] { CopyCommand(context), cancellationToken });
             await task.ConfigureAwait(false);
             return task.GetType().GetProperty("Result").GetValue(task);
         }
@@ -530,14 +546,14 @@ namespace Daevsoft.Lib
         {
             if (value == DBNull.Value)
             {
-                writeNull.Invoke(importer, null);
+                BulkCopyReflection.Call(writeNull, importer, null);
                 return;
             }
             method = Close(method, value);
             var parameters = method.GetParameters();
-            method.Invoke(importer, parameters.Length == 1
+            BulkCopyReflection.Call(method, importer, parameters.Length == 1
                 ? new[] { value }
-                : new[] { value, TypeValue(parameters[1].ParameterType, column.ClrType) });
+                : new[] { value, TypeValue(parameters[1].ParameterType, column.ClrType, value) });
         }
 
         private static async Task WriteValueAsync(object importer, MethodInfo method, object value, BulkCopyColumn column, CancellationToken cancellationToken)
@@ -546,9 +562,8 @@ namespace Daevsoft.Lib
             var parameters = method.GetParameters();
             var arguments = parameters.Length == 2
                 ? new[] { value, (object)cancellationToken }
-                : new[] { value, TypeValue(parameters[1].ParameterType, column.ClrType), (object)cancellationToken };
-            var task = method.Invoke(importer, arguments) as Task;
-            if (task == null) throw new NotSupportedException(method.Name + " did not return a Task.");
+                : new[] { value, TypeValue(parameters[1].ParameterType, column.ClrType, value), (object)cancellationToken };
+            var task = BulkCopyReflection.CallAsync(method, importer, arguments);
             await task.ConfigureAwait(false);
         }
 
@@ -557,9 +572,12 @@ namespace Daevsoft.Lib
             return method.IsGenericMethodDefinition ? method.MakeGenericMethod(value.GetType()) : method;
         }
 
-        private static object TypeValue(Type parameterType, Type clrType)
+        private static object TypeValue(Type parameterType, Type clrType, object value)
         {
             if (parameterType == typeof(DbType)) return DbTypeValue(clrType);
+            // Npgsql rejects a UTC DateTime for "timestamp" and a non-UTC one for "timestamptz".
+            if (value is DateTime dateTime && dateTime.Kind == DateTimeKind.Utc)
+                return Enum.Parse(parameterType, "TimestampTz", true);
             return Enum.Parse(parameterType, PostgreSqlType(clrType), true);
         }
 
@@ -599,6 +617,8 @@ namespace Daevsoft.Lib
             if (type == typeof(Guid)) return "Uuid";
             if (type == typeof(DateTimeOffset)) return "Timestamptz";
             if (type == typeof(TimeSpan)) return "Interval";
+            if (type.FullName == "System.DateOnly") return "Date";
+            if (type.FullName == "System.TimeOnly") return "Time";
             switch (Type.GetTypeCode(type))
             {
                 case TypeCode.Byte:
@@ -619,8 +639,7 @@ namespace Daevsoft.Lib
 
         private static async Task InvokeAsync(MethodInfo method, object target, object[] arguments)
         {
-            var task = method.Invoke(target, arguments) as Task;
-            if (task == null) throw new NotSupportedException(method.Name + " did not return a Task.");
+            var task = BulkCopyReflection.CallAsync(method, target, arguments);
             await task.ConfigureAwait(false);
         }
     }
