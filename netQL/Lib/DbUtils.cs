@@ -48,11 +48,13 @@ namespace Daevsoft.Lib
         private List<string> groupByColumns;
         private bool useTransaction;
         private bool ownsTransaction;
+        private bool transactionAborted;
         private bool ownsConnection = true;
         private bool disposed;
         private int executing;
         private System.Data.IsolationLevel isolationLevel = System.Data.IsolationLevel.Unspecified;
         private List<IDbDataParameter> additionalParameters;
+        private readonly HashSet<string> additionalParameterNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private bool keepAliveConnection;
         private string providerName;
         private string baseQuery;
@@ -234,12 +236,12 @@ namespace Daevsoft.Lib
             EnsureAvailable();
             if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("A parameter name is required.", nameof(name));
             name = name.TrimStart('@', ':', '?');
-            if (additionalParameters.Any(p => string.Equals(p.ParameterName, name, StringComparison.OrdinalIgnoreCase)))
+            if (!additionalParameterNames.Add(name))
                 throw new ArgumentException("Duplicate parameter name: " + name, nameof(name));
             var parameter = CreateParameter();
             parameter.DbType = type;
             parameter.ParameterName = name;
-            parameter.Value = value ?? DBNull.Value;
+            parameter.Value = ToProviderValue(value, type);
             additionalParameters.Add(parameter);
             return this;
         }
@@ -276,7 +278,7 @@ namespace Daevsoft.Lib
                 string sql = "SELECT " + columns + " FROM " + WrapTable(table, providerName == "Oracle");
                 return Query(sql);
             }
-            var xColumns = columns.Split(',').Select(x => x.Trim()).ToArray();
+            var xColumns = SplitColumns(columns).ToArray();
             return Select(xColumns, table);
         }
         public DbUtils WhereNotIn(string columnName, Func<DbUtils, DbUtils> subQuery)
@@ -353,6 +355,7 @@ namespace Daevsoft.Lib
             }
             var properties = wheres.GetType().GetProperties().AsEnumerable();
             int propertiesLength = properties.Count();
+            if (propertiesLength == 0) throw new ArgumentException("A filter object needs at least one property.", nameof(wheres));
 
             for (int i = 0; i < propertiesLength; i++)
             {
@@ -382,6 +385,7 @@ namespace Daevsoft.Lib
             }
             var properties = wheres.GetType().GetProperties().AsEnumerable();
             int propertiesLength = properties.Count();
+            if (propertiesLength == 0) throw new ArgumentException("A filter object needs at least one property.", nameof(wheres));
 
             for (int i = 0; i < propertiesLength; i++)
             {
@@ -455,7 +459,7 @@ namespace Daevsoft.Lib
             {
                 Column = columnName,
                 Operator = oOperator,
-                ValueOperator = valueOperator,
+                ValueOperator = CheckOperator(valueOperator),
                 Value = "(" + subQuery.GenerateQuery() + ")",
                 SubDbUtil = subQuery
             });
@@ -513,7 +517,7 @@ namespace Daevsoft.Lib
         {
             string bindName = BindColumnName(columnName);
             EnsureAvailable();
-            whereValues.Add(new SetWhere { Column = columnName, BindName = bindName, Value = value, VType = GetType(value), CustomBind = customBind, ValueOperator = oOperator });
+            whereValues.Add(new SetWhere { Column = columnName, BindName = bindName, Value = value, VType = GetType(value), CustomBind = customBind, ValueOperator = CheckOperator(oOperator) });
             return this;
         }
         public DbUtils OrWhere(string columnName, object value, DbType type)
@@ -541,19 +545,19 @@ namespace Daevsoft.Lib
         {
             string bindName = BindColumnName(columnName);
             EnsureAvailable();
-            whereValues.Add(new SetWhere { Column = columnName, BindName = bindName, Value = value, VType = GetType(value), CustomBind = customBind, Operator = "OR", ValueOperator = oOperator });
+            whereValues.Add(new SetWhere { Column = columnName, BindName = bindName, Value = value, VType = GetType(value), CustomBind = customBind, Operator = "OR", ValueOperator = CheckOperator(oOperator) });
             return this;
         }
         public DbUtils WhereRaw(string whereQuery)
         {
             EnsureAvailable();
-            whereValues.Add(new SetWhereRaw { Column = null, BindName = null, Value = whereQuery, ValueOperator = string.Empty });
+            whereValues.Add(new SetWhereRaw { Column = null, BindName = null, Value = CheckPredicate(whereQuery), ValueOperator = string.Empty, IsRaw = true, IsPredicate = true });
             return this;
         }
         public DbUtils OrWhereRaw(string whereQuery)
         {
             EnsureAvailable();
-            whereValues.Add(new SetWhereRaw { Column = null, BindName = null, Value = whereQuery, Operator = "OR", IsRaw = true, ValueOperator = string.Empty });
+            whereValues.Add(new SetWhereRaw { Column = null, BindName = null, Value = CheckPredicate(whereQuery), Operator = "OR", IsRaw = true, ValueOperator = string.Empty, IsPredicate = true });
             return this;
         }
         public DbUtils OrWhereRaw(string columnName, object value, Func<string, string> customBind = null)
@@ -588,7 +592,7 @@ namespace Daevsoft.Lib
         {
             EnsureAvailable();
             if (!Enum.IsDefined(typeof(Order), orderType)) throw new ArgumentOutOfRangeException(nameof(orderType));
-            string clause = string.Join(",", columns.Split(',').Select(x => WrapQuot(x) + " " + orderType));
+            string clause = string.Join(",", SplitColumns(columns).Select(x => WrapQuot(x) + " " + orderType));
             orderAdditional = string.IsNullOrEmpty(orderAdditional)
                 ? " ORDER BY " + clause
                 : orderAdditional + ", " + clause;
@@ -740,6 +744,8 @@ namespace Daevsoft.Lib
                     operand = "(" + string.Join(",", list.Items.Select(item => bindSymbol + item.BindName)) + ")";
                 else if (value is SubWhere sub)
                     operand = "(" + (sub.Column == null ? sub.SubDbUtil.GenerateWhere(true) : sub.SubDbUtil.GenerateQuery()) + ")";
+                else if (value is SetWhereRaw predicate && predicate.IsPredicate)
+                    operand = "(" + value.Value + ")";
                 else if (value is SetWhereRaw)
                     operand = Convert.ToString(value.Value, System.Globalization.CultureInfo.InvariantCulture);
                 else if ((value.Value == null || value.Value == DBNull.Value) && value.CustomBind == null && IsNullComparison(valueOperator))
@@ -943,6 +949,7 @@ namespace Daevsoft.Lib
             joinValues.Clear();
             groupByColumns?.Clear();
             additionalParameters.Clear();
+            additionalParameterNames.Clear();
             baseQuery = null;
             queryAlias = null;
         }
@@ -955,9 +962,24 @@ namespace Daevsoft.Lib
                 throw new InvalidOperationException("A NetQL operation is already running.");
         }
 
+        // A failed statement rolls the owned transaction back. Until the caller acknowledges that with
+        // Rollback() or starts a new Transaction(), a write would silently autocommit half a unit of work.
+        private void EnsureTransactionUsable()
+        {
+            if (transactionAborted)
+                throw new InvalidOperationException("The transaction was rolled back because an earlier statement failed. Call Rollback() before starting new work; continuing would write outside the transaction.");
+        }
+
+        private static bool IsPlainSelect(string sql)
+        {
+            sql = sql.TrimStart();
+            return sql.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase) && sql.Length > 6 && !char.IsLetterOrDigit(sql[6]) && sql[6] != '_';
+        }
+
         private void PrepareCommand()
         {
             if (string.IsNullOrWhiteSpace(baseQuery)) throw new InvalidOperationException("Call Query or Select before executing.");
+            if (!IsPlainSelect(baseQuery)) EnsureTransactionUsable();
             command = connection.CreateCommand();
             command.CommandType = commandType;
             command.CommandText = GenerateQuery();
@@ -975,7 +997,7 @@ namespace Daevsoft.Lib
                 var parameter = command.CreateParameter();
                 parameter.ParameterName = value.BindName;
                 parameter.DbType = value.VType;
-                parameter.Value = value.Value ?? DBNull.Value;
+                parameter.Value = ToProviderValue(value.Value, value.VType);
                 command.Parameters.Add(parameter);
             }
         }
@@ -1003,6 +1025,7 @@ namespace Daevsoft.Lib
         private void AbortOwnedTransaction(Exception original)
         {
             if (!ownsTransaction) return;
+            transactionAborted = true;
             try { EndTransaction(false); }
             catch (Exception cleanup) { original.Data["NetQL.RollbackError"] = cleanup; }
         }
@@ -1020,6 +1043,7 @@ namespace Daevsoft.Lib
         {
             EnsureAvailable();
             if (transaction != null) throw new InvalidOperationException("Complete the active transaction before changing transaction mode.");
+            transactionAborted = false;
             this.useTransaction = useTransaction;
             return this;
         }
@@ -1039,6 +1063,7 @@ namespace Daevsoft.Lib
             if (!ReferenceEquals(dbTransaction.Connection, connection) || connection.State != ConnectionState.Open)
                 throw new ArgumentException("The transaction must belong to this open connection.", nameof(dbTransaction));
             transaction = dbTransaction;
+            transactionAborted = false;
             useTransaction = true;
             ownsTransaction = false;
             ownsConnection = false;
@@ -1067,6 +1092,7 @@ namespace Daevsoft.Lib
             EnterOperation();
             try
             {
+                EnsureTransactionUsable();
                 if (!force && useTransaction) return transaction;
                 EndTransaction(true);
                 return transaction;
@@ -1182,6 +1208,7 @@ namespace Daevsoft.Lib
             {
                 transaction = null;
                 useTransaction = false;
+                transactionAborted = false;
                 var current = command;
                 command = null;
                 Clear();
@@ -1214,7 +1241,11 @@ namespace Daevsoft.Lib
         public void Rollback()
         {
             EnterOperation();
-            try { EndTransaction(false); }
+            try
+            {
+                transactionAborted = false;
+                EndTransaction(false);
+            }
             finally { System.Threading.Volatile.Write(ref executing, 0); }
         }
         private void InitGroupBy()

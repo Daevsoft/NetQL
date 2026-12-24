@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Data;
 using System.Data.Common;
 using System.Globalization;
+using System.Reflection;
 
 namespace Daevsoft.Lib
 {
@@ -65,6 +66,13 @@ namespace Daevsoft.Lib
             return GetValue<D>(ordinal);
         }
 
+        private static object? Call(Type type, string method, object value, IFormatProvider? provider = null)
+        {
+            var types = provider == null ? new[] { value.GetType() } : new[] { value.GetType(), typeof(IFormatProvider) };
+            var arguments = provider == null ? new[] { value } : new[] { value, provider };
+            return type.GetMethod(method, types)!.Invoke(null, BindingFlags.DoNotWrapExceptions, null, arguments, null);
+        }
+
         internal static object? ConvertValue(object? value, Type targetType)
         {
             if (targetType == null)
@@ -102,6 +110,29 @@ namespace Daevsoft.Lib
             }
             if (targetType == typeof(TimeSpan) && value is string timeSpan)
                 return TimeSpan.Parse(timeSpan, CultureInfo.InvariantCulture);
+
+            // DateOnly/TimeOnly are newer than the library targets, so they are reached by name.
+            // Drivers disagree on the CLR type of date/time columns (Npgsql 10 returns DateOnly/TimeOnly).
+            var sourceName = value.GetType().FullName;
+            if (sourceName == "System.DateOnly" && (targetType == typeof(DateTime) || targetType == typeof(DateTimeOffset)))
+            {
+                var date = new DateTime((int)value.GetType().GetProperty("DayNumber")!.GetValue(value)! * TimeSpan.TicksPerDay);
+                return targetType == typeof(DateTime) ? (object)date : new DateTimeOffset(date, TimeSpan.Zero);
+            }
+            if (sourceName == "System.TimeOnly" && targetType == typeof(TimeSpan))
+                return new TimeSpan((long)value.GetType().GetProperty("Ticks")!.GetValue(value)!);
+            if (targetType.FullName == "System.DateOnly")
+            {
+                if (value is DateTimeOffset offset) value = offset.DateTime;
+                if (value is DateTime) return Call(targetType, "FromDateTime", value);
+                if (value is string) return Call(targetType, "Parse", value, CultureInfo.InvariantCulture);
+            }
+            if (targetType.FullName == "System.TimeOnly")
+            {
+                if (value is TimeSpan) return Call(targetType, "FromTimeSpan", value);
+                if (value is DateTime) return Call(targetType, "FromDateTime", value);
+                if (value is string) return Call(targetType, "Parse", value, CultureInfo.InvariantCulture);
+            }
 
             return Convert.ChangeType(value, targetType, CultureInfo.InvariantCulture);
         }
